@@ -1,0 +1,190 @@
+- beans:
+    - name: processedOrders
+      type: org.apache.camel.support.processor.idempotent.MemoryIdempotentRepository
+- route:
+    id: shop-order-intake
+    description: "Lab 6 - order message from the web shop -> ERP OData -> response message"
+    routeConfigurationId: shop-orders-errors
+    nodePrefixId: shop-order-intake
+    from:
+      id: shop-orders-request-source
+      description: "Point-to-Point Channel: RabbitMQ Source (shop-orders-request)"
+      uri: kamelet:spring-rabbitmq-source
+      parameters:
+        host: rabbitmq
+        port: 5672
+        username: "{{env:MQ_USER}}"
+        password: "{{env:MQ_PASSWORD}}"
+        exchangeName: default
+        queues: "{{mq.request}}"
+      steps:
+        - convertBodyTo:
+            id: order-message-to-text
+            type: String
+        - setVariable:
+            id: keep-raw-message
+            description: Original message for the invalid / dead letter channels
+            name: rawMessage
+            simple:
+              expression: ${body}
+        - log:
+            id: log-order-received
+            message: "\"Order message received: ${body}\""
+        - unmarshal:
+            id: parse-order-json
+            json:
+              library: Jackson
+        - setVariable:
+            id: remember-order
+            name: order
+            simple:
+              expression: ${body}
+        - setVariable:
+            id: remember-correlation-id
+            description: "Correlation Identifier chosen by the shop"
+            name: correlationId
+            groovy:
+              expression: "exchange.message.body instanceof Map ? exchange.message.body.correlationId?.toString() : null"
+        - validate:
+            id: validate-order-message
+            description: "Message validation: correlationId, customer e-mail and at least one item with productId and quantity"
+            groovy:
+              expression: |-
+                def o = exchange.message.body
+                o instanceof Map && o.correlationId && o.customer instanceof Map && o.customer.email &&
+                  o.items instanceof List && !o.items.isEmpty() &&
+                  o.items.every { it instanceof Map && it.productId && it.quantity instanceof Number && it.quantity >= 1 && it.quantity <= 50 }
+        - idempotentConsumer:
+            id: idempotent-receiver
+            description: "Idempotent Receiver: an order (correlationId) creates at most one ERP order"
+            idempotentRepository: processedOrders
+            skipDuplicate: false
+            expression:
+              simple:
+                expression: ${variable.correlationId}
+            steps:
+              - filter:
+                  id: ignore-duplicates
+                  description: Message was already processed
+                  simple:
+                    expression: ${exchangeProperty.CamelDuplicateMessage} == true
+                  steps:
+                    - log:
+                        id: log-duplicate
+                        loggingLevel: WARN
+                        message: "\"Duplicate order message ignored: \" + exchange.getVariable('correlationId')"
+                    - stop:
+                        id: stop-duplicate
+              - to:
+                  id: enrich-customer
+                  description: "Content Enricher: ERP customer ID (find or create)"
+                  uri: direct:erp-customer
+              - to:
+                  id: enrich-products
+                  description: "Content Enricher: ERP product IDs, prices and stock"
+                  uri: direct:erp-products
+              - setBody:
+                  id: translate-to-erp-order
+                  description: "Message Translator: shop order -> ERP OData Order (deep insert)"
+                  groovy:
+                    expression: |-
+                      def order = exchange.getVariable('order')
+                      def byProductId = exchange.getVariable('erpProducts').collectEntries { [(it.productID): it] }
+                      def problems = []
+                      def items = []
+                      order.items.each { item ->
+                        def label = item.name ?: item.productId
+                        def product = byProductId[item.productId]
+                        if (product == null) { problems << (label + ' is not sold by the ERP.'); return }
+                        def price = new BigDecimal(product.price.toString())
+                        if (item.unitPrice != null && new BigDecimal(item.unitPrice.toString()).compareTo(price) != 0) {
+                          problems << ('The price of ' + label + ' changed to ' + price + ' EUR.')
+                        }
+                        int quantity = item.quantity as int
+                        items << [product_ID: product.ID, quantity: quantity,
+                                  itemAmount: price.multiply(quantity).setScale(2), currency_code: product.currency_code ?: 'EUR']
+                      }
+                      if (problems) { exchange.setVariable('reason', problems.join(' ')); return order }
+                      def amount = items.sum { it.itemAmount }
+                      exchange.setVariable('orderAmount', amount)
+                      [customer_ID: exchange.getVariable('customerId'),
+                       orderDate: order.orderDate ?: java.time.LocalDate.now(java.time.ZoneId.of('Europe/Berlin')).toString(),
+                       orderAmount: amount, currency_code: 'EUR', items: items]
+              - choice:
+                  id: order-acceptable
+                  description: "Content-Based Router: can the ERP take this order?"
+                  when:
+                    - id: order-not-acceptable
+                      description: Unknown product or changed price
+                      simple:
+                        expression: ${variable.reason} != null
+                      steps:
+                        - setVariable:
+                            id: status-rejected
+                            name: status
+                            constant:
+                              expression: REJECTED
+                        - log:
+                            id: log-rejected
+                            loggingLevel: WARN
+                            message: "\"Order \" + exchange.getVariable('correlationId') + \" rejected: \" + exchange.getVariable('reason')"
+                        - to:
+                            id: reply-rejected
+                            uri: direct:send-order-response
+                  otherwise:
+                    id: create-erp-order
+                    steps:
+                      - marshal:
+                          id: erp-order-to-json
+                          json:
+                            library: Jackson
+                      - removeHeaders:
+                          id: clean-headers-before-post
+                          pattern: "*"
+                      - setHeader:
+                          id: http-method-post
+                          name: CamelHttpMethod
+                          constant:
+                            expression: POST
+                      - setHeader:
+                          id: content-type-json
+                          name: Content-Type
+                          constant:
+                            expression: application/json
+                      - to:
+                          id: post-erp-order
+                          description: "POST /odata/v4/simple-erp/Orders (ERP checks stock and reserves it)"
+                          uri: http
+                          parameters:
+                            httpUri: "{{erp.odata}}/Orders"
+                            authMethod: Basic
+                            authUsername: "{{env:ERP_USER}}"
+                            authPassword: "{{env:ERP_PASSWORD}}"
+                            authenticationPreemptive: true
+                            connectTimeout: 3000
+                            responseTimeout: 10000
+                      - unmarshal:
+                          id: parse-erp-order
+                          json:
+                            library: Jackson
+                      - setVariable:
+                          id: remember-erp-order-id
+                          name: erpOrderId
+                          simple:
+                            expression: ${body[orderID]}
+                      - setVariable:
+                          id: remember-order-amount
+                          name: orderAmount
+                          simple:
+                            expression: ${body[orderAmount]}
+                      - setVariable:
+                          id: status-confirmed
+                          name: status
+                          constant:
+                            expression: CONFIRMED
+                      - log:
+                          id: log-confirmed
+                          message: "\"ERP order \" + exchange.getVariable('erpOrderId') + \" created for \" + exchange.getVariable('correlationId')"
+                      - to:
+                          id: reply-confirmed
+                          uri: direct:send-order-response

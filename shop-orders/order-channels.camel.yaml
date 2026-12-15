@@ -1,0 +1,163 @@
+- route:
+    id: send-order-response
+    description: "Request-Reply: response message with the Correlation Identifier to shop-orders-response"
+    routeConfigurationId: shop-orders-subroutes
+    nodePrefixId: send-order-response
+    from:
+      id: send-order-response-direct
+      uri: direct
+      parameters:
+        name: send-order-response
+      steps:
+        - filter:
+            id: reply-only-with-correlation-id
+            description: Without a correlationId the shop cannot match an answer
+            simple:
+              expression: ${variable.correlationId} != null
+            steps:
+              - setBody:
+                  id: build-order-response
+                  description: "Message Translator: result -> OrderResponse"
+                  groovy:
+                    expression: |-
+                      [messageType: 'OrderResponse',
+                       correlationId: exchange.getVariable('correlationId'),
+                       status: exchange.getVariable('status'),
+                       erpOrderId: exchange.getVariable('erpOrderId'),
+                       orderAmount: exchange.getVariable('orderAmount'),
+                       currency: 'EUR',
+                       reason: exchange.getVariable('reason'),
+                       processedAt: java.time.OffsetDateTime.now().toString()]
+              - marshal:
+                  id: order-response-to-json
+                  json:
+                    library: Jackson
+              - removeHeaders:
+                  id: clean-headers-response
+                  pattern: "*"
+              - setHeader:
+                  id: response-correlation-header
+                  name: correlationId
+                  simple:
+                    expression: ${variable.correlationId}
+              - setHeader:
+                  id: response-content-type
+                  name: Content-Type
+                  constant:
+                    expression: application/json
+              - log:
+                  id: log-order-response
+                  message: "\"Order response sent: ${body}\""
+              - to:
+                  id: shop-orders-response-sink
+                  description: "RabbitMQ Sink (shop-orders-response)"
+                  uri: kamelet:spring-rabbitmq-sink
+                  parameters:
+                    host: rabbitmq
+                    port: 5672
+                    username: "{{env:MQ_USER}}"
+                    password: "{{env:MQ_PASSWORD}}"
+                    exchangeName: default
+                    routingKey: "{{mq.response}}"
+- route:
+    id: to-dead-letter-queue
+    description: "Dead Letter Channel: original order message + reason to shop-orders-dlq"
+    routeConfigurationId: shop-orders-subroutes
+    nodePrefixId: to-dead-letter-queue
+    from:
+      id: dead-letter-direct
+      uri: direct
+      parameters:
+        name: to-dead-letter-queue
+      steps:
+        - setBody:
+            id: dead-letter-original-message
+            simple:
+              expression: ${variable.rawMessage}
+        - removeHeaders:
+            id: clean-headers-dead-letter
+            pattern: "*"
+        - setHeader:
+            id: dead-letter-correlation-id
+            name: correlationId
+            simple:
+              expression: ${variable.correlationId}
+        - setHeader:
+            id: dead-letter-reason
+            name: x-failure-reason
+            simple:
+              expression: ${variable.reason}
+        - setHeader:
+            id: dead-letter-content-type
+            name: Content-Type
+            constant:
+              expression: application/json
+        - log:
+            id: log-dead-letter
+            loggingLevel: WARN
+            message: "\"Order \" + exchange.getVariable('correlationId') + \" moved to the dead letter queue: \" + exchange.getVariable('reason')"
+        - to:
+            id: dead-letter-sink
+            description: "RabbitMQ Sink (shop-orders-dlq)"
+            uri: kamelet:spring-rabbitmq-sink
+            parameters:
+              host: rabbitmq
+              port: 5672
+              username: "{{env:MQ_USER}}"
+              password: "{{env:MQ_PASSWORD}}"
+              exchangeName: default
+              routingKey: "{{mq.dead-letter}}"
+        - script:
+            id: forget-processed-order
+            description: "A message from the dead letter queue may be sent again later: remove it from the Idempotent Receiver"
+            groovy:
+              expression: |-
+                def id = exchange.getVariable('correlationId')
+                if (id != null) exchange.context.registry.lookupByName('processedOrders').remove(id.toString())
+- route:
+    id: to-invalid-message-channel
+    description: "Invalid Message Channel: unreadable or incomplete order messages to shop-orders-invalid"
+    routeConfigurationId: shop-orders-subroutes
+    nodePrefixId: to-invalid-message-channel
+    from:
+      id: invalid-message-direct
+      uri: direct
+      parameters:
+        name: to-invalid-message-channel
+      steps:
+        - setBody:
+            id: invalid-original-message
+            simple:
+              expression: ${variable.rawMessage}
+        - removeHeaders:
+            id: clean-headers-invalid
+            pattern: "*"
+        - setHeader:
+            id: invalid-reason
+            name: x-failure-reason
+            simple:
+              expression: ${variable.reason}
+        - log:
+            id: log-invalid
+            loggingLevel: WARN
+            message: "\"Invalid order message moved to the invalid message channel: \" + exchange.getVariable('reason')"
+        - to:
+            id: invalid-sink
+            description: "RabbitMQ Sink (shop-orders-invalid)"
+            uri: kamelet:spring-rabbitmq-sink
+            parameters:
+              host: rabbitmq
+              port: 5672
+              username: "{{env:MQ_USER}}"
+              password: "{{env:MQ_PASSWORD}}"
+              exchangeName: default
+              routingKey: "{{mq.invalid}}"
+        - setVariable:
+            id: status-rejected-invalid
+            name: status
+            constant:
+              expression: REJECTED
+        - to:
+            id: reply-invalid
+            description: Tell the shop, if the message had a correlationId
+            uri: direct:send-order-response

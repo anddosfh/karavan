@@ -1,0 +1,156 @@
+- route:
+    id: erp-customer
+    description: "Content Enricher: find the ERP customer by e-mail (OData $filter), create it if missing"
+    routeConfigurationId: shop-orders-subroutes
+    nodePrefixId: erp-customer
+    from:
+      id: erp-customer-direct
+      uri: direct
+      parameters:
+        name: erp-customer
+      steps:
+        - removeHeaders:
+            id: clean-headers-customer
+            pattern: "*"
+        - setHeader:
+            id: customer-query
+            description: "$filter=tolower(email) eq '<email>'"
+            name: CamelHttpQuery
+            groovy:
+              expression: |-
+                def email = exchange.getVariable('order').customer.email.toString().trim().toLowerCase().replace("'", "''")
+                '$filter=' + URLEncoder.encode("tolower(email) eq '" + email + "'", 'UTF-8').replace('+', '%20') + '&$select=ID,name,email'
+        - setHeader:
+            id: http-method-get-customer
+            name: CamelHttpMethod
+            constant:
+              expression: GET
+        - to:
+            id: get-erp-customers
+            description: GET /odata/v4/simple-erp/Customers
+            uri: http
+            parameters:
+              httpUri: "{{erp.odata}}/Customers"
+              authMethod: Basic
+              authUsername: "{{env:ERP_USER}}"
+              authPassword: "{{env:ERP_PASSWORD}}"
+              authenticationPreemptive: true
+              connectTimeout: 3000
+              responseTimeout: 10000
+        - unmarshal:
+            id: parse-customers
+            json:
+              library: Jackson
+        - choice:
+            id: customer-known
+            when:
+              - id: customer-exists
+                simple:
+                  expression: ${body[value].size()} > 0
+                steps:
+                  - setVariable:
+                      id: existing-customer-id
+                      name: customerId
+                      simple:
+                        expression: ${body[value][0][ID]}
+            otherwise:
+              id: customer-missing
+              steps:
+                - setBody:
+                    id: new-customer
+                    description: "Message Translator: shop customer -> ERP Customer"
+                    groovy:
+                      expression: |-
+                        def c = exchange.getVariable('order').customer
+                        [name: (c.name ?: c.email).toString().take(100), email: c.email.toString().trim().take(100),
+                         street: c.address ? c.address.toString().take(100) : null]
+                - marshal:
+                    id: customer-to-json
+                    json:
+                      library: Jackson
+                - removeHeaders:
+                    id: clean-headers-new-customer
+                    pattern: "*"
+                - setHeader:
+                    id: http-method-post-customer
+                    name: CamelHttpMethod
+                    constant:
+                      expression: POST
+                - setHeader:
+                    id: content-type-customer
+                    name: Content-Type
+                    constant:
+                      expression: application/json
+                - to:
+                    id: post-erp-customer
+                    description: POST /odata/v4/simple-erp/Customers
+                    uri: http
+                    parameters:
+                      httpUri: "{{erp.odata}}/Customers"
+                      authMethod: Basic
+                      authUsername: "{{env:ERP_USER}}"
+                      authPassword: "{{env:ERP_PASSWORD}}"
+                      authenticationPreemptive: true
+                      connectTimeout: 3000
+                      responseTimeout: 10000
+                - unmarshal:
+                    id: parse-new-customer
+                    json:
+                      library: Jackson
+                - setVariable:
+                    id: new-customer-id
+                    name: customerId
+                    simple:
+                      expression: ${body[ID]}
+                - log:
+                    id: log-new-customer
+                    message: "\"New ERP customer \" + exchange.getVariable('customerId') + \" for \" + exchange.getVariable('order').customer.email"
+- route:
+    id: erp-products
+    description: "Content Enricher: ERP product IDs (UUID), prices and stock for the ordered productIDs"
+    routeConfigurationId: shop-orders-subroutes
+    nodePrefixId: erp-products
+    from:
+      id: erp-products-direct
+      uri: direct
+      parameters:
+        name: erp-products
+      steps:
+        - removeHeaders:
+            id: clean-headers-products
+            pattern: "*"
+        - setHeader:
+            id: products-query
+            description: "$filter=productID eq 'A' or productID eq 'B' ..."
+            name: CamelHttpQuery
+            groovy:
+              expression: |-
+                def ids = exchange.getVariable('order').items.collect { it.productId.toString() }.unique()
+                def filter = ids.collect { "productID eq '" + it.replace("'", "''") + "'" }.join(' or ')
+                '$filter=' + URLEncoder.encode(filter, 'UTF-8').replace('+', '%20') + '&$select=ID,productID,name,price,currency_code,stock'
+        - setHeader:
+            id: http-method-get-products
+            name: CamelHttpMethod
+            constant:
+              expression: GET
+        - to:
+            id: get-erp-products
+            description: GET /odata/v4/simple-erp/Products
+            uri: http
+            parameters:
+              httpUri: "{{erp.odata}}/Products"
+              authMethod: Basic
+              authUsername: "{{env:ERP_USER}}"
+              authPassword: "{{env:ERP_PASSWORD}}"
+              authenticationPreemptive: true
+              connectTimeout: 3000
+              responseTimeout: 10000
+        - unmarshal:
+            id: parse-products
+            json:
+              library: Jackson
+        - setVariable:
+            id: remember-erp-products
+            name: erpProducts
+            simple:
+              expression: ${body[value]}

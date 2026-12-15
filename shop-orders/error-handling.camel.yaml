@@ -1,0 +1,184 @@
+- routeConfiguration:
+    id: shop-orders-errors
+    description: "Lab 6 - error handling of the order intake route (the sub-routes pass their errors up to it)"
+    onException:
+      - onException:
+          id: invalid-order-message
+          description: "Invalid Message Channel: message misses required data - no retry"
+          exception:
+            - org.apache.camel.ValidationException
+          handled:
+            constant:
+              expression: "true"
+          steps:
+            - setVariable:
+                id: invalid-reason
+                name: reason
+                constant:
+                  expression: "The order message is incomplete: correlationId, customer e-mail and items (productId, quantity 1-50) are required."
+            - to:
+                id: invalid-to-channel
+                uri: direct:to-invalid-message-channel
+      - onException:
+          id: unreadable-order-message
+          description: "Invalid Message Channel: message is not JSON - no retry"
+          exception:
+            - com.fasterxml.jackson.core.JsonProcessingException
+          handled:
+            constant:
+              expression: "true"
+          steps:
+            - setVariable:
+                id: unreadable-reason
+                name: reason
+                constant:
+                  expression: "The order message is not valid JSON."
+            - to:
+                id: unreadable-to-channel
+                uri: direct:to-invalid-message-channel
+      - onException:
+          id: erp-rejected-order
+          description: "ERP rejects the order (HTTP 4xx, e.g. 409 too little stock) - business error, no retry"
+          exception:
+            - org.apache.camel.http.base.HttpOperationFailedException
+          onWhen:
+            simple:
+              expression: ${exception.statusCode} >= 400 && ${exception.statusCode} < 500 && ${exception.statusCode} != 401 && ${exception.statusCode} != 403
+          handled:
+            constant:
+              expression: "true"
+          steps:
+            - setBody:
+                id: erp-error-body
+                simple:
+                  expression: ${exception.responseBody}
+            - setVariable:
+                id: erp-error-message
+                description: "CAP error format: {error: {code, message}}"
+                name: reason
+                jsonpath:
+                  expression: $.error.message
+                  suppressExceptions: true
+            - removeVariable:
+                id: no-amount-for-rejected
+                name: orderAmount
+            - setVariable:
+                id: status-rejected-by-erp
+                name: status
+                constant:
+                  expression: REJECTED
+            - log:
+                id: log-rejected-by-erp
+                loggingLevel: WARN
+                message: "\"ERP rejected order \" + exchange.getVariable('correlationId') + \": \" + exchange.getVariable('reason')"
+            - to:
+                id: reply-rejected-by-erp
+                uri: direct:send-order-response
+      - onException:
+          id: erp-unavailable
+          description: "ERP not reachable (connection refused, network unreachable) / HTTP 5xx, 401, 403: retry 3x with exponential back-off (1 s, 2 s, 4 s), then FAILED + dead letter queue"
+          exception:
+            - java.net.SocketException
+            - java.net.UnknownHostException
+            - org.apache.hc.core5.http.NoHttpResponseException
+            - org.apache.camel.http.base.HttpOperationFailedException
+          redeliveryPolicy:
+            maximumRedeliveries: 3
+            redeliveryDelay: "1000"
+            backOffMultiplier: "2"
+            useExponentialBackOff: true
+            retryAttemptedLogLevel: WARN
+          handled:
+            constant:
+              expression: "true"
+          steps:
+            - setVariable:
+                id: unavailable-reason
+                name: reason
+                simple:
+                  expression: "The ERP is not reachable (${exception.class.simpleName}: ${exception.message}). Your order was not placed."
+            - setVariable:
+                id: status-failed-unavailable
+                name: status
+                constant:
+                  expression: FAILED
+            - to:
+                id: reply-failed-unavailable
+                uri: direct:send-order-response
+            - to:
+                id: dead-letter-unavailable
+                uri: direct:to-dead-letter-queue
+      - onException:
+          id: erp-timeout
+          description: "ERP did not answer in time: the order may exist, so no retry (createOrder is not idempotent) - FAILED + dead letter queue"
+          exception:
+            - java.net.SocketTimeoutException
+          handled:
+            constant:
+              expression: "true"
+          steps:
+            - setVariable:
+                id: timeout-reason
+                name: reason
+                constant:
+                  expression: "The ERP did not answer in time. Please check your order history before ordering again."
+            - setVariable:
+                id: status-failed-timeout
+                name: status
+                constant:
+                  expression: FAILED
+            - to:
+                id: reply-failed-timeout
+                uri: direct:send-order-response
+            - to:
+                id: dead-letter-timeout
+                uri: direct:to-dead-letter-queue
+      - onException:
+          id: message-delivery-failed
+          description: "Response could not be delivered to RabbitMQ: retry 5x; then the request is rejected and the broker dead-letters it (x-dead-letter-routing-key)"
+          exception:
+            - org.springframework.amqp.AmqpException
+          redeliveryPolicy:
+            maximumRedeliveries: 5
+            redeliveryDelay: "1000"
+            backOffMultiplier: "2"
+            useExponentialBackOff: true
+            retryAttemptedLogLevel: WARN
+          handled:
+            constant:
+              expression: "false"
+          steps:
+            - log:
+                id: log-delivery-failed
+                loggingLevel: ERROR
+                message: "\"Could not deliver the response for order \" + exchange.getVariable('correlationId') + \" (ERP order \" + exchange.getVariable('erpOrderId') + \"): \" + exchange.getProperty('CamelExceptionCaught')"
+      - onException:
+          id: unexpected-error
+          description: "Anything else: FAILED + dead letter queue"
+          exception:
+            - java.lang.Exception
+          handled:
+            constant:
+              expression: "true"
+          steps:
+            - setVariable:
+                id: unexpected-reason
+                name: reason
+                simple:
+                  expression: "The order could not be processed (${exception.class.simpleName}: ${exception.message})."
+            - setVariable:
+                id: status-failed-unexpected
+                name: status
+                constant:
+                  expression: FAILED
+            - to:
+                id: reply-failed-unexpected
+                uri: direct:send-order-response
+            - to:
+                id: dead-letter-unexpected
+                uri: direct:to-dead-letter-queue
+- routeConfiguration:
+    id: shop-orders-subroutes
+    description: "Sub-routes have no error handler of their own: errors go up to shop-order-intake"
+    errorHandler:
+      noErrorHandler: {}

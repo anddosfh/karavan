@@ -1,0 +1,14 @@
+services:
+  shop-orders:
+    container_name: shop-orders
+    image: shop-orders
+    restart: always
+    ports:
+      - "8084:8080"
+    networks:
+      - karavan
+    environment:
+      - ERP_USER=${ERP_USER}
+      - ERP_PASSWORD=${ERP_PASSWORD}
+      - MQ_USER=${MQ_USER}
+      - MQ_PASSWORD=${MQ_PASSWORD}
