@@ -1,0 +1,23 @@
+- route:
+    id: route-error-handler
+    description: Default DLQ
+    nodePrefixId: route-error-handler
+    from:
+      id: defaultDLQ
+      uri: direct
+      parameters:
+        name: defaultDLQ
+      steps:
+        - log:
+            id: log6399
+            message: exchangeProperties.CamelExceptionCaught
+- routeConfiguration:
+    errorHandler:
+      id: errorHandlerf4e8
+      deadLetterChannel:
+        id: deadLetterChannel199e
+        deadLetterUri: direct:defaultDLQ
+        redeliveryPolicy:
+          id: redeliveryPolicy708f
+          maximumRedeliveries: 0
+          redeliveryDelay: "500"
