@@ -1,0 +1,38 @@
+- route:
+    id: erp-products-mq
+    description: Lab 5 - products request via RabbitMQ, response to erp-products-response
+    nodePrefixId: erp-products-mq
+    from:
+      id: erp-products-request-source
+      description: RabbitMQ Source (erp-products-request)
+      uri: kamelet:spring-rabbitmq-source
+      parameters:
+        host: rabbitmq
+        port: 5672
+        username: "{{env:MQ_USER}}"
+        password: "{{env:MQ_PASSWORD}}"
+        exchangeName: default
+        queues: erp-products-request
+      steps:
+        - convertBodyTo:
+            id: request-to-text
+            type: String
+        - log:
+            id: log-products-request
+            message: "\"Received products request from MQ: ${body}\""
+        - to:
+            id: call-erp-products-route
+            uri: direct
+            parameters:
+              name: erp-products-route
+        - to:
+            id: erp-products-response-sink
+            description: RabbitMQ Sink (erp-products-response)
+            uri: kamelet:spring-rabbitmq-sink
+            parameters:
+              host: rabbitmq
+              port: 5672
+              username: "{{env:MQ_USER}}"
+              password: "{{env:MQ_PASSWORD}}"
+              exchangeName: default
+              routingKey: erp-products-response

@@ -1,0 +1,14 @@
+services:
+  erp-integration:
+    container_name: erp-integration
+    image: erp-integration
+    restart: always
+    ports:
+      - "8083:8080"
+    networks:
+      - karavan
+    environment:
+      - ERP_USER=${ERP_USER}
+      - ERP_PASSWORD=${ERP_PASSWORD}
+      - MQ_USER=${MQ_USER}
+      - MQ_PASSWORD=${MQ_PASSWORD}

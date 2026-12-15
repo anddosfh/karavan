@@ -1,0 +1,9 @@
+- rest:
+    id: erp-products-service
+    description: ERP Products Service
+    path: products
+    get:
+      - id: get-products
+        routeId: erp-products-rest
+        produces: application/json
+        to: direct:erp-products-route

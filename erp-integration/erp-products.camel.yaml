@@ -1,0 +1,43 @@
+- route:
+    id: erp-products-route
+    description: Lab 5 - read the products from the ERP (OData) and return them as a plain JSON array
+    nodePrefixId: erp-products-route
+    from:
+      id: erp-products-direct
+      description: Reusable entry point for REST and RabbitMQ
+      uri: direct
+      parameters:
+        name: erp-products-route
+      steps:
+        - removeHeaders:
+            id: remove-http-headers
+            description: Remove the CamelHttp* headers of the caller
+            pattern: CamelHttp*
+        - to:
+            id: call-erp-products
+            description: GET ERP OData Products
+            uri: http
+            parameters:
+              httpUri: http://host.docker.internal:4004/odata/v4/simple-erp/Products
+              httpMethod: GET
+              authMethod: Basic
+              authUsername: "{{env:ERP_USER}}"
+              authPassword: "{{env:ERP_PASSWORD}}"
+              bridgeEndpoint: false
+        - unmarshal:
+            id: unmarshal-odata-response
+            json:
+              id: json-odata
+              library: Jackson
+        - setBody:
+            id: extract-value-array
+            description: Keep only the value array of the OData answer
+            expression:
+              simple:
+                id: simple-value
+                expression: ${body[value]}
+        - marshal:
+            id: marshal-products
+            json:
+              id: json-products
+              library: Jackson
