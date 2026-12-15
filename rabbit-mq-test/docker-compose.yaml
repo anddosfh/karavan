@@ -1,0 +1,12 @@
+services:
+  rabbit-mq-test:
+    container_name: rabbit-mq-test
+    image: rabbit-mq-test
+    restart: always
+    ports:
+      - "8082:8080"
+    networks:
+      - karavan
+    environment:
+      - MQ_USER=${MQ_USER}
+      - MQ_PASSWORD=${MQ_PASSWORD}

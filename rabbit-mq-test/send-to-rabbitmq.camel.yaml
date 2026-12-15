@@ -1,0 +1,29 @@
+- route:
+    id: send-to-mq
+    description: Lab 4 - send a message to RabbitMQ every 5 s
+    nodePrefixId: send-to-mq
+    from:
+      id: trigger-mq-message
+      description: Trigger a message every 5 s
+      uri: timer
+      parameters:
+        timerName: Trigger MQ Message
+        period: "5000"
+      steps:
+        - setBody:
+            id: add-message-to-body
+            expression:
+              simple:
+                id: send-simple
+                expression: Message sent to RabbitMQ at ${date:now:yyyy-MM-dd HH:mm:ss}
+        - to:
+            id: send-message-to-mq
+            description: RabbitMQ Sink (default exchange, routing key test-queue)
+            uri: kamelet:spring-rabbitmq-sink
+            parameters:
+              host: rabbitmq
+              port: 5672
+              username: "{{env:MQ_USER}}"
+              password: "{{env:MQ_PASSWORD}}"
+              exchangeName: default
+              routingKey: test-queue
